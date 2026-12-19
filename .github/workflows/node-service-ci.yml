@@ -4,66 +4,51 @@ on:
   workflow_call:
     inputs:
       node-version:
-        description: Node.js runtime version
         type: string
         default: '22'
       install-command:
-        description: Dependency installation command
         type: string
         default: 'npm ci --ignore-scripts'
       build-command:
-        description: Optional build or validation command
         type: string
         default: ''
       test-command:
-        description: Test command
         type: string
         default: 'npm test -- --runInBand'
       working-directory:
-        description: Working directory for Node commands
         type: string
         default: '.'
       cache-dependency-path:
-        description: package-lock or npm cache dependency path
         type: string
         default: 'package-lock.json'
       docker-build:
-        description: Build the service Docker image
         type: boolean
         default: true
       docker-file:
-        description: Dockerfile path
         type: string
         default: 'Dockerfile'
       docker-context:
-        description: Docker build context
         type: string
         default: '.'
-      image-name:
-        description: Docker image name
-        type: string
-        required: true
       docker-push:
-        description: Push the Docker image to GHCR
         type: boolean
         default: false
       docker-platform:
-        description: Docker target platform
         type: string
         default: 'linux/arm64'
+      image-name:
+        type: string
+        required: true
       cache-scope:
-        description: BuildKit GHA cache scope
         type: string
         default: 'node-service'
     secrets:
-      npm_token:
-        description: GitHub Packages token for private npm dependencies
+      NPM_TOKEN:
         required: false
 
 permissions:
   contents: read
   packages: write
-  actions: write
 
 jobs:
   test:
@@ -80,8 +65,8 @@ jobs:
         run: ${{ inputs.install-command }}
         working-directory: ${{ inputs.working-directory }}
         env:
-          NPM_TOKEN: ${{ secrets.npm_token }}
-          NODE_AUTH_TOKEN: ${{ secrets.npm_token }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
       - name: Build or validate
         if: ${{ inputs.build-command != '' }}
         run: ${{ inputs.build-command }}
@@ -117,33 +102,4 @@ jobs:
           cache-from: type=gha,scope=${{ inputs.cache-scope }}
           cache-to: type=gha,mode=max,scope=${{ inputs.cache-scope }}
           secrets: |
-            github_token=${{ secrets.npm_token }}
-
-  cache-cleanup:
-    name: Retain recent Actions caches
-    needs: docker
-    if: ${{ success() && github.event_name == 'push' }}
-    runs-on: [self-hosted, Linux, ARM64]
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    steps:
-      - name: Delete older Actions caches
-        run: |
-          cache_ids="$(
-            gh api \
-              -H "Accept: application/vnd.github+json" \
-              "/repos/$GITHUB_REPOSITORY/actions/caches?per_page=100" |
-            jq -r '
-              .actions_caches
-              | sort_by(.created_at)
-              | reverse
-              | .[2:]
-              | .[].id
-            '
-          )"
-
-          for cache_id in $cache_ids; do
-            gh api --method DELETE \
-              -H "Accept: application/vnd.github+json" \
-              "/repos/$GITHUB_REPOSITORY/actions/caches/$cache_id"
-          done
+            github_token=${{ secrets.NPM_TOKEN }}
