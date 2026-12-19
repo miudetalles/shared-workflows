@@ -1,0 +1,85 @@
+name: Node service CI
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        description: Node.js runtime version
+        type: string
+        default: '22'
+      install-command:
+        description: Dependency installation command
+        type: string
+        default: 'npm ci --ignore-scripts'
+      build-command:
+        description: Optional build or validation command
+        type: string
+        default: ''
+      test-command:
+        description: Test command
+        type: string
+        default: 'npm test -- --runInBand'
+      working-directory:
+        description: Working directory for Node commands
+        type: string
+        default: '.'
+      cache-dependency-path:
+        description: package-lock or npm cache dependency path
+        type: string
+        default: 'package-lock.json'
+      docker-build:
+        description: Build the service Docker image
+        type: boolean
+        default: true
+      docker-file:
+        description: Dockerfile path
+        type: string
+        default: 'Dockerfile'
+      docker-context:
+        description: Docker build context
+        type: string
+        default: '.'
+      image-name:
+        description: Docker image name
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test
+    runs-on: [self-hosted, Linux, X64]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+          cache-dependency-path: ${{ inputs.cache-dependency-path }}
+      - name: Install dependencies
+        run: ${{ inputs.install-command }}
+        working-directory: ${{ inputs.working-directory }}
+      - name: Build or validate
+        if: ${{ inputs.build-command != '' }}
+        run: ${{ inputs.build-command }}
+        working-directory: ${{ inputs.working-directory }}
+      - name: Run tests
+        run: ${{ inputs.test-command }}
+        working-directory: ${{ inputs.working-directory }}
+
+  docker:
+    name: Docker build
+    needs: test
+    if: ${{ inputs.docker-build }}
+    runs-on: [self-hosted, Linux, X64]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: ${{ inputs.docker-context }}
+          file: ${{ inputs.docker-file }}
+          push: false
+          tags: ${{ inputs.image-name }}:${{ github.sha }}
