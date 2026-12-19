@@ -42,8 +42,22 @@ on:
       cache-scope:
         type: string
         default: 'node-service'
+      # JSON-encoded runs-on value. Local default: self-hosted ARM64.
+      # Public runner repo passes '"ubuntu-24.04-arm"'.
+      runs-on:
+        type: string
+        default: '["self-hosted","Linux","ARM64"]'
+      # Event-driven mode (repository_dispatch). Leave empty to check out the caller repo.
+      source-repository:
+        type: string
+        default: ''
+      source-sha:
+        type: string
+        default: ''
     secrets:
       NPM_TOKEN:
+        required: false
+      SOURCE_REPO_PAT:
         required: false
 
 permissions:
@@ -53,9 +67,14 @@ permissions:
 jobs:
   test:
     name: Test
-    runs-on: [self-hosted, Linux, ARM64]
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.source-repository || github.repository }}
+          ref: ${{ inputs.source-sha || github.sha }}
+          token: ${{ secrets.SOURCE_REPO_PAT || github.token }}
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ inputs.node-version }}
@@ -79,9 +98,14 @@ jobs:
     name: Docker build
     needs: test
     if: ${{ inputs.docker-build }}
-    runs-on: [self-hosted, Linux, ARM64]
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.source-repository || github.repository }}
+          ref: ${{ inputs.source-sha || github.sha }}
+          token: ${{ secrets.SOURCE_REPO_PAT || github.token }}
+          persist-credentials: false
       - uses: docker/setup-buildx-action@v4
       - name: Login to GHCR
         if: ${{ inputs.docker-push }}
@@ -97,7 +121,7 @@ jobs:
           platforms: ${{ inputs.docker-platform }}
           push: ${{ inputs.docker-push }}
           tags: |
-            ${{ inputs.image-name }}:${{ github.sha }}
+            ${{ inputs.image-name }}:${{ inputs.source-sha || github.sha }}
             ${{ inputs.image-name }}:latest
           cache-from: type=gha,scope=${{ inputs.cache-scope }}
           cache-to: type=gha,mode=max,scope=${{ inputs.cache-scope }}

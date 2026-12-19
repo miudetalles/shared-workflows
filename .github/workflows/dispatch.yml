@@ -1,0 +1,67 @@
+name: Dispatch to runner
+
+# Reusable dispatcher. Sends a repository_dispatch to the public runner repo.
+on:
+  workflow_call:
+    inputs:
+      profile:
+        description: 'Runner profile: node-service | node-package-publish'
+        type: string
+        required: true
+      runner-repo:
+        description: 'owner/name of the runner repository'
+        type: string
+        required: true
+      config:
+        description: 'JSON object with profile inputs'
+        type: string
+        default: '{}'
+    secrets:
+      RUNNER_DISPATCH_PAT:
+        required: true
+
+permissions: {}
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Send repository_dispatch
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_DISPATCH_PAT }}
+          RUNNER_REPO: ${{ inputs.runner-repo }}
+          PROFILE: ${{ inputs.profile }}
+          CONFIG: ${{ inputs.config }}
+          EVENT_NAME: ${{ github.event_name }}
+          SOURCE_REPO: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
+          PUSH_SHA: ${{ github.sha }}
+          PUSH_REF: ${{ github.ref_name }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_REF: ${{ github.event.pull_request.head.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::${GH_TOKEN}"
+
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            SHA="${PR_SHA}"; REF="${PR_REF}"
+          else
+            SHA="${PUSH_SHA}"; REF="${PUSH_REF}"
+          fi
+
+          jq -n \
+            --arg et     "ci-${PROFILE}" \
+            --arg sha    "$SHA" \
+            --arg ref    "$REF" \
+            --arg event  "$EVENT_NAME" \
+            --arg repo   "$SOURCE_REPO" \
+            --arg actor  "$ACTOR" \
+            --arg pr     "${PR_NUMBER:-}" \
+            --argjson cfg "$CONFIG" \
+            '{event_type: $et,
+              client_payload: {sha:$sha, ref:$ref, event_type:$event,
+                               repository:$repo, actor:$actor, pr_number:$pr,
+                               config:$cfg}}' \
+          | gh api -X POST "repos/${RUNNER_REPO}/dispatches" --input - >/dev/null

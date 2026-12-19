@@ -1,0 +1,80 @@
+name: Node package publish
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        type: string
+        default: '22'
+      working-directory:
+        type: string
+        default: '.'
+      cache-dependency-path:
+        type: string
+        default: 'package-lock.json'
+      registry-url:
+        type: string
+        default: 'https://npm.pkg.github.com'
+      scope:
+        type: string
+        required: true
+      lint-command:
+        type: string
+        default: 'npm run lint'
+      build-command:
+        type: string
+        default: 'npm run build'
+      test-command:
+        type: string
+        default: 'npm test -- --runInBand'
+      runs-on:
+        type: string
+        default: '["self-hosted","Linux","ARM64"]'
+      source-repository:
+        type: string
+        default: ''
+      source-sha:
+        type: string
+        default: ''
+    secrets:
+      SOURCE_REPO_PAT:
+        required: false
+      PACKAGES_PAT:
+        required: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    name: Publish package
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.source-repository || github.repository }}
+          ref: ${{ inputs.source-sha || github.sha }}
+          token: ${{ secrets.SOURCE_REPO_PAT || github.token }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node-version }}
+          registry-url: ${{ inputs.registry-url }}
+          scope: ${{ inputs.scope }}
+          cache: npm
+          cache-dependency-path: ${{ inputs.cache-dependency-path }}
+      - run: npm ci --ignore-scripts
+      - run: ${{ inputs.lint-command }}
+      - run: ${{ inputs.build-command }}
+      - run: ${{ inputs.test-command }}
+      - name: Publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.PACKAGES_PAT || secrets.GITHUB_TOKEN }}
+        run: |
+          echo "::add-mask::${NODE_AUTH_TOKEN}"
+          npm publish
