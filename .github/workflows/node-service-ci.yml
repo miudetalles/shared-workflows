@@ -51,20 +51,12 @@ on:
         description: Docker target platform
         type: string
         default: 'linux/arm64'
-      runner:
-        description: Self-hosted runner label
-        type: string
-        default: 'ARM64'
       cache-scope:
         description: BuildKit GHA cache scope
         type: string
         default: 'node-service'
-      keep-caches:
-        description: Number of newest Actions caches to retain
-        type: number
-        default: 2
     secrets:
-      npm-token:
+      npm_token:
         description: GitHub Packages token for private npm dependencies
         required: false
 
@@ -76,7 +68,7 @@ permissions:
 jobs:
   test:
     name: Test
-    runs-on: [self-hosted, Linux, "${{ inputs.runner }}"]
+    runs-on: [self-hosted, Linux, ARM64]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -88,8 +80,8 @@ jobs:
         run: ${{ inputs.install-command }}
         working-directory: ${{ inputs.working-directory }}
         env:
-          NPM_TOKEN: ${{ secrets.npm-token }}
-          NODE_AUTH_TOKEN: ${{ secrets.npm-token }}
+          NPM_TOKEN: ${{ secrets.npm_token }}
+          NODE_AUTH_TOKEN: ${{ secrets.npm_token }}
       - name: Build or validate
         if: ${{ inputs.build-command != '' }}
         run: ${{ inputs.build-command }}
@@ -102,7 +94,7 @@ jobs:
     name: Docker build
     needs: test
     if: ${{ inputs.docker-build }}
-    runs-on: [self-hosted, Linux, "${{ inputs.runner }}"]
+    runs-on: [self-hosted, Linux, ARM64]
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
@@ -121,20 +113,19 @@ jobs:
           push: ${{ inputs.docker-push }}
           tags: |
             ${{ inputs.image-name }}:${{ github.sha }}
-            ${{ inputs.docker-push && format('{0}:latest', inputs.image-name) || '' }}
+            ${{ inputs.image-name }}:latest
           cache-from: type=gha,scope=${{ inputs.cache-scope }}
           cache-to: type=gha,mode=max,scope=${{ inputs.cache-scope }}
           secrets: |
-            github_token=${{ secrets.npm-token }}
+            github_token=${{ secrets.npm_token }}
 
   cache-cleanup:
     name: Retain recent Actions caches
     needs: docker
     if: ${{ success() && github.event_name == 'push' }}
-    runs-on: [self-hosted, Linux, "${{ inputs.runner }}"]
+    runs-on: [self-hosted, Linux, ARM64]
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      KEEP_CACHES: ${{ inputs.keep-caches }}
     steps:
       - name: Delete older Actions caches
         run: |
@@ -142,11 +133,11 @@ jobs:
             gh api \
               -H "Accept: application/vnd.github+json" \
               "/repos/$GITHUB_REPOSITORY/actions/caches?per_page=100" |
-            jq -r --argjson keep "$KEEP_CACHES" '
+            jq -r '
               .actions_caches
               | sort_by(.created_at)
               | reverse
-              | .[$keep:]
+              | .[2:]
               | .[].id
             '
           )"
