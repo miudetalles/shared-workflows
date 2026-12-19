@@ -59,6 +59,8 @@ on:
         required: false
       SOURCE_REPO_PAT:
         required: false
+      REGISTRY_TOKEN:
+        required: false
 
 permissions:
   contents: read
@@ -113,7 +115,7 @@ jobs:
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          password: ${{ secrets.REGISTRY_TOKEN || secrets.GITHUB_TOKEN }}
       - uses: docker/build-push-action@v7
         with:
           context: ${{ inputs.docker-context }}
