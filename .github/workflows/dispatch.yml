@@ -5,7 +5,7 @@ on:
   workflow_call:
     inputs:
       profile:
-        description: 'Runner profile: node-service | node-package-publish'
+        description: 'Runner profile: node-service | node-package-publish | node-frontend'
         type: string
         required: true
       runner-repo:

@@ -1,0 +1,267 @@
+name: Node frontend CI
+
+# Reusable pipeline for large Vite/Vue frontends.
+# Stages run in parallel: typecheck | sharded tests (+ merged coverage gate) | docker build.
+# The image is pushed only after every gate passes, and only for refs matching `push-refs`.
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        type: string
+        default: '22'
+      install-command:
+        type: string
+        default: 'npm ci'
+      typecheck-command:
+        type: string
+        default: 'npx vue-tsc --noEmit'
+      lint-command:
+        type: string
+        default: ''
+      # JSON array of shard indexes and the total shard count (must match).
+      test-shards:
+        type: string
+        default: '[1,2,3,4]'
+      test-shard-total:
+        type: number
+        default: 4
+      working-directory:
+        type: string
+        default: '.'
+      cache-dependency-path:
+        type: string
+        default: 'package-lock.json'
+      docker-build:
+        type: boolean
+        default: true
+      docker-file:
+        type: string
+        default: 'Dockerfile'
+      docker-context:
+        type: string
+        default: '.'
+      # Newline-separated KEY=VALUE build args.
+      docker-build-args:
+        type: string
+        default: ''
+      docker-push:
+        type: boolean
+        default: false
+      # Comma-separated bash globs matched against source-ref (branch or tag name).
+      push-refs:
+        type: string
+        default: 'main'
+      docker-platform:
+        type: string
+        default: 'linux/arm64'
+      image-name:
+        type: string
+        required: true
+      cache-scope:
+        type: string
+        default: 'node-frontend'
+      runs-on:
+        type: string
+        default: '["self-hosted","Linux","ARM64"]'
+      source-repository:
+        type: string
+        default: ''
+      source-sha:
+        type: string
+        default: ''
+      # Branch or tag name of the source event (used by push-refs).
+      source-ref:
+        type: string
+        default: ''
+    secrets:
+      NPM_TOKEN:
+        required: false
+      SOURCE_REPO_PAT:
+        required: false
+      REGISTRY_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  typecheck:
+    name: Typecheck
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.source-repository || github.repository }}
+          ref: ${{ inputs.source-sha || github.sha }}
+          token: ${{ secrets.SOURCE_REPO_PAT || github.token }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+          cache-dependency-path: ${{ inputs.cache-dependency-path }}
+      - name: Install dependencies
+        run: ${{ inputs.install-command }}
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Typecheck
+        run: ${{ inputs.typecheck-command }}
+        working-directory: ${{ inputs.working-directory }}
+      - name: Lint
+        if: ${{ inputs.lint-command != '' }}
+        run: ${{ inputs.lint-command }}
+        working-directory: ${{ inputs.working-directory }}
+
+  test:
+    name: Test (shard ${{ matrix.shard }}/${{ inputs.test-shard-total }})
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.test-shards) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.source-repository || github.repository }}
+          ref: ${{ inputs.source-sha || github.sha }}
+          token: ${{ secrets.SOURCE_REPO_PAT || github.token }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+          cache-dependency-path: ${{ inputs.cache-dependency-path }}
+      - name: Install dependencies
+        run: ${{ inputs.install-command }}
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      # Thresholds are enforced once, on the merged report. Shards only collect.
+      - name: Run shard
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          CI: 'true'
+          SHARD: ${{ matrix.shard }}
+          SHARD_TOTAL: ${{ inputs.test-shard-total }}
+        run: >-
+          npx vitest run --coverage --coverage.reporter=json
+          --coverage.thresholds.statements=0 --coverage.thresholds.branches=0
+          --coverage.thresholds.functions=0 --coverage.thresholds.lines=0
+          --reporter=blob --outputFile.blob=.vitest-reports/blob-${SHARD}.json
+          --shard=${SHARD}/${SHARD_TOTAL}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vitest-blob-${{ matrix.shard }}
+          path: ${{ inputs.working-directory }}/.vitest-reports/
+          include-hidden-files: true
+          retention-days: 1
+          if-no-files-found: error
+
+  coverage:
+    name: Coverage gate
+    needs: test
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.source-repository || github.repository }}
+          ref: ${{ inputs.source-sha || github.sha }}
+          token: ${{ secrets.SOURCE_REPO_PAT || github.token }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+          cache-dependency-path: ${{ inputs.cache-dependency-path }}
+      - name: Install dependencies
+        run: ${{ inputs.install-command }}
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: vitest-blob-*
+          merge-multiple: true
+          path: ${{ inputs.working-directory }}/.vitest-reports
+      - name: Merge reports and enforce thresholds
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          CI: 'true'
+        run: npx vitest --merge-reports --coverage --coverage.reporter=text-summary
+
+  docker-build:
+    name: Docker build
+    if: ${{ inputs.docker-build }}
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.source-repository || github.repository }}
+          ref: ${{ inputs.source-sha || github.sha }}
+          token: ${{ secrets.SOURCE_REPO_PAT || github.token }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: ${{ inputs.docker-context }}
+          file: ${{ inputs.docker-file }}
+          platforms: ${{ inputs.docker-platform }}
+          push: false
+          build-args: ${{ inputs.docker-build-args }}
+          cache-from: type=gha,scope=${{ inputs.cache-scope }}
+          cache-to: type=gha,mode=max,scope=${{ inputs.cache-scope }}
+
+  docker-push:
+    name: Docker push
+    needs: [typecheck, coverage, docker-build]
+    if: ${{ inputs.docker-build && inputs.docker-push }}
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    steps:
+      - name: Decide whether this ref is publishable
+        id: plan
+        env:
+          REF: ${{ inputs.source-ref }}
+          PUSH_REFS: ${{ inputs.push-refs }}
+        run: |
+          set -euo pipefail
+          push=false
+          IFS=',' read -ra pats <<< "${PUSH_REFS}"
+          for p in "${pats[@]}"; do
+            p="${p// /}"
+            # shellcheck disable=SC2053
+            [[ -n "$p" && "${REF}" == $p ]] && push=true
+          done
+          echo "push=${push}" >> "$GITHUB_OUTPUT"
+          echo "ref='${REF}' publishable=${push}"
+      - uses: actions/checkout@v7
+        if: ${{ steps.plan.outputs.push == 'true' }}
+        with:
+          repository: ${{ inputs.source-repository || github.repository }}
+          ref: ${{ inputs.source-sha || github.sha }}
+          token: ${{ secrets.SOURCE_REPO_PAT || github.token }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+        if: ${{ steps.plan.outputs.push == 'true' }}
+      - name: Login to GHCR
+        if: ${{ steps.plan.outputs.push == 'true' }}
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.REGISTRY_TOKEN || secrets.GITHUB_TOKEN }}
+      # Same scope as docker-build, so this is a cache hit, not a rebuild.
+      - uses: docker/build-push-action@v7
+        if: ${{ steps.plan.outputs.push == 'true' }}
+        with:
+          context: ${{ inputs.docker-context }}
+          file: ${{ inputs.docker-file }}
+          platforms: ${{ inputs.docker-platform }}
+          push: true
+          build-args: ${{ inputs.docker-build-args }}
+          tags: |
+            ${{ inputs.image-name }}:${{ inputs.source-sha || github.sha }}
+            ${{ inputs.image-name }}:latest
+          cache-from: type=gha,scope=${{ inputs.cache-scope }}
