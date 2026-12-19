@@ -78,6 +78,10 @@ on:
         required: false
       GITOPS_PAT:
         required: false
+      GITOPS_APP_ID:
+        required: false
+      GITOPS_APP_PRIVATE_KEY:
+        required: false
 
 permissions:
   contents: read
@@ -174,9 +178,19 @@ jobs:
         run: |
           docker buildx imagetools inspect "${IMAGE}" >/dev/null \
             || { echo "::error::${IMAGE} not found in the registry; refusing to open a release PR"; exit 1; }
+      # Preferred credential: a GitHub App installed on the gitops repo (short-lived token, no expiry to manage).
+      - name: GitOps App token
+        id: app
+        if: ${{ secrets.GITOPS_APP_ID != '' }}
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.GITOPS_APP_ID }}
+          private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner == 'miudetalles' && 'aanmys' || github.repository_owner }}
+          repositories: platform-gitops
       - name: Open or update the release PR
         env:
-          GH_TOKEN: ${{ secrets.GITOPS_PAT }}
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.GITOPS_PAT }}
           GITOPS_REPO: ${{ inputs.gitops-repo }}
           SERVICE: ${{ inputs.gitops-service }}
           FILE: tenant-apps/${{ inputs.gitops-env }}/${{ inputs.gitops-app }}.yaml
@@ -186,9 +200,10 @@ jobs:
           SOURCE_SHA: ${{ inputs.source-sha || github.sha }}
         run: |
           set -euo pipefail
-          [ -n "${GH_TOKEN}" ] || { echo "::error::GITOPS_PAT secret is not set"; exit 1; }
+          [ -n "${GH_TOKEN}" ] || { echo "::error::no gitops credential: set GITOPS_APP_ID/GITOPS_APP_PRIVATE_KEY or GITOPS_PAT"; exit 1; }
           echo "::add-mask::${GH_TOKEN}"
           BRANCH="release/${ENVIRONMENT}-${SERVICE}"
+          gh auth setup-git
           gh repo clone "${GITOPS_REPO}" gitops -- --depth 1 -q
           cd gitops
           git config user.name  "miu-release-bot"
