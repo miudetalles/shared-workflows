@@ -19,7 +19,7 @@ on:
       runs-on:
         description: 'JSON-encoded runs-on. Must NOT be a billed hosted runner for private repos.'
         type: string
-        default: 'ubuntu-slim' # ["self-hosted","Linux","ARM64"]
+        default: '["ubuntu-slim"]' # ["self-hosted","Linux","ARM64"]
     secrets:
       RUNNER_DISPATCH_PAT:
         required: true
