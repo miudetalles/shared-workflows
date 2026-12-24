@@ -1,7 +1,7 @@
 name: Rust desktop CI
 
-# Lint and test on Linux, Windows and macOS. With `publish`, also build the four binaries and
-# publish a GitHub Release on the source repository.
+# Lint and test on Windows. With `publish`, also build the Windows binary and publish a GitHub
+# Release on the source repository. Windows is the only platform in production.
 #
 # The caller is a public repository: nothing built here is uploaded as a workflow artifact (anyone
 # could download it). Each build goes straight to a draft release on the source repository.
@@ -33,7 +33,7 @@ on:
         type: string
         default: ''
       linux-packages:
-        description: 'Space-separated apt packages needed to build on Linux'
+        description: 'Unused while only Windows is built; kept so existing callers stay valid'
         type: string
         default: ''
     secrets:
@@ -50,7 +50,7 @@ env:
 jobs:
   lint:
     name: fmt + clippy
-    runs-on: ubuntu-22.04
+    runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -66,22 +66,13 @@ jobs:
         with:
           shared-key: ${{ inputs.bin-name }}-lint
           save-if: ${{ inputs.publish }}
-      - name: System libraries
-        if: inputs.linux-packages != ''
-        env:
-          PACKAGES: ${{ inputs.linux-packages }}
-        run: sudo apt-get update && sudo apt-get install -y $PACKAGES
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --locked -- -D warnings
 
   test:
-    name: test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: test
+    runs-on: windows-latest
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-22.04, windows-latest, macos-15]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -92,13 +83,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ${{ inputs.bin-name }}-test-${{ matrix.os }}
+          shared-key: ${{ inputs.bin-name }}-test
           save-if: ${{ inputs.publish }}
-      - name: System libraries
-        if: runner.os == 'Linux' && inputs.linux-packages != ''
-        env:
-          PACKAGES: ${{ inputs.linux-packages }}
-        run: sudo apt-get update && sudo apt-get install -y $PACKAGES
       - run: cargo test --all-targets --locked
 
   # Created before building so that a token without write access fails in seconds, not minutes.
@@ -139,18 +125,13 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   build:
-    name: build (${{ matrix.name }})
+    name: build (windows-x86_64)
     needs: draft
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     timeout-minutes: 60
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - { name: linux-x86_64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, ext: tar.gz }
-          - { name: windows-x86_64, os: windows-latest, target: x86_64-pc-windows-msvc, ext: zip }
-          - { name: macos-arm64, os: macos-15, target: aarch64-apple-darwin, ext: tar.gz }
-          - { name: macos-x86_64, os: macos-15, target: x86_64-apple-darwin, ext: tar.gz }
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      PLATFORM: windows-x86_64
     steps:
       - uses: actions/checkout@v7
         with:
@@ -160,20 +141,14 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ env.TARGET }}
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ${{ inputs.bin-name }}-${{ matrix.target }}
-      - name: System libraries
-        if: runner.os == 'Linux' && inputs.linux-packages != ''
-        env:
-          PACKAGES: ${{ inputs.linux-packages }}
-        run: sudo apt-get update && sudo apt-get install -y $PACKAGES
+          shared-key: ${{ inputs.bin-name }}-${{ env.TARGET }}
       - name: Build
         shell: bash
         env:
           TAG: ${{ needs.draft.outputs.tag }}
-          TARGET: ${{ matrix.target }}
         # The app reports this version to the fleet registry and compares it when updating.
         run: |
           export POS_VERSION="${TAG#v}"
@@ -184,32 +159,22 @@ jobs:
           GH_TOKEN: ${{ secrets.SOURCE_REPO_PAT }}
           GH_REPO: ${{ inputs.source-repository }}
           TAG: ${{ needs.draft.outputs.tag }}
-          TARGET: ${{ matrix.target }}
-          PLATFORM: ${{ matrix.name }}
-          EXT: ${{ matrix.ext }}
           BIN_NAME: ${{ inputs.bin-name }}
           PACKAGE_FILES: ${{ inputs.package-files }}
           WINDOWS_FILES: ${{ inputs.windows-files }}
         run: |
           set -euo pipefail
-          exe=""
-          if [ "$RUNNER_OS" = "Windows" ]; then exe=".exe"; fi
-          bin="target/$TARGET/release/$BIN_NAME$exe"
+          bin="target/$TARGET/release/$BIN_NAME.exe"
 
           name="$BIN_NAME-$TAG-$PLATFORM"
           mkdir "$name"
-          cp "$bin" $PACKAGE_FILES "$name/"
-          if [ -n "$exe" ] && [ -n "$WINDOWS_FILES" ]; then cp $WINDOWS_FILES "$name/"; fi
-          if [ "$EXT" = "zip" ]; then
-            7z a "$name.zip" "$name" > /dev/null
-          else
-            tar -czf "$name.tar.gz" "$name"
-          fi
+          cp "$bin" $PACKAGE_FILES $WINDOWS_FILES "$name/"
+          7z a "$name.zip" "$name" > /dev/null
 
-          # Bare binary named like the backend expects (<bin>-<os>-<arch>[.exe]): used by self-update.
-          raw="$BIN_NAME-$PLATFORM$exe"
+          # Bare binary named like the backend expects (<bin>-<os>-<arch>.exe): used by self-update.
+          raw="$BIN_NAME-$PLATFORM.exe"
           cp "$bin" "$raw"
-          gh release upload "$TAG" "$name.$EXT" "$raw" --clobber
+          gh release upload "$TAG" "$name.zip" "$raw" --clobber
 
   publish:
     name: publish release
