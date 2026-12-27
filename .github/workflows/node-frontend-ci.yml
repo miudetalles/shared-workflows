@@ -1,7 +1,7 @@
 name: Node frontend CI
 
 # Reusable pipeline for large Vite/Vue frontends.
-# Stages run in parallel: typecheck | sharded tests (+ merged coverage gate) | docker build.
+# Stages run in parallel: security scan | typecheck | sharded tests (+ merged coverage gate) | docker build.
 # The image is pushed only after every gate passes, and only for refs matching `push-refs`.
 
 on:
@@ -87,17 +87,29 @@ permissions:
   packages: write
 
 jobs:
+  security:
+    name: Security
+    permissions:
+      contents: read
+    uses: ./.github/workflows/security-scan.yml
+    with:
+      runs-on: ${{ inputs.runs-on }}
+      source-repository: ${{ inputs.source-repository }}
+      source-sha: ${{ inputs.source-sha }}
+    secrets:
+      SOURCE_REPO_PAT: ${{ secrets.SOURCE_REPO_PAT }}
+
   typecheck:
     name: Typecheck
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ inputs.source-repository || github.repository }}
           ref: ${{ inputs.source-sha || github.sha }}
           token: ${{ secrets.SOURCE_REPO_PAT || github.token }}
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ inputs.node-version }}
           cache: npm
@@ -123,13 +135,13 @@ jobs:
       matrix:
         shard: ${{ fromJSON(inputs.test-shards) }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ inputs.source-repository || github.repository }}
           ref: ${{ inputs.source-sha || github.sha }}
           token: ${{ secrets.SOURCE_REPO_PAT || github.token }}
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ inputs.node-version }}
           cache: npm
@@ -152,7 +164,7 @@ jobs:
           --coverage.thresholds.functions=0 --coverage.thresholds.lines=0
           --reporter=blob --outputFile.blob=.vitest-reports/blob-${SHARD}.json
           --shard=${SHARD}/${SHARD_TOTAL}
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vitest-blob-${{ matrix.shard }}
           path: ${{ inputs.working-directory }}/.vitest-reports/
@@ -165,13 +177,13 @@ jobs:
     needs: test
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ inputs.source-repository || github.repository }}
           ref: ${{ inputs.source-sha || github.sha }}
           token: ${{ secrets.SOURCE_REPO_PAT || github.token }}
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ inputs.node-version }}
           cache: npm
@@ -181,7 +193,7 @@ jobs:
         working-directory: ${{ inputs.working-directory }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: vitest-blob-*
           merge-multiple: true
@@ -196,29 +208,74 @@ jobs:
     name: Docker build
     if: ${{ inputs.docker-build }}
     runs-on: ${{ fromJSON(inputs.runs-on) }}
+    env:
+      # enforce (default) | warn | off
+      IMAGE_MODE: ${{ vars.SECURITY_IMAGE_SCAN_MODE || vars.SECURITY_SCAN_MODE || 'enforce' }}
+      DETAILS: ${{ inputs.source-repository == '' || vars.SECURITY_SCAN_DETAILS == 'true' }}
+      TRIVY_VERSION: '0.77.0'
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ inputs.source-repository || github.repository }}
           ref: ${{ inputs.source-sha || github.sha }}
           token: ${{ secrets.SOURCE_REPO_PAT || github.token }}
           persist-credentials: false
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/build-push-action@v7
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # The scan needs a single-platform tarball; for a platform list the first one is scanned.
+      - name: Pick the platform to scan
+        id: scan-platform
+        env:
+          PLATFORMS: ${{ inputs.docker-platform }}
+        run: echo "platform=${PLATFORMS%%,*}" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ inputs.docker-context }}
           file: ${{ inputs.docker-file }}
-          platforms: ${{ inputs.docker-platform }}
+          platforms: ${{ steps.scan-platform.outputs.platform }}
           push: false
+          provenance: false
+          outputs: ${{ env.IMAGE_MODE != 'off' && format('type=docker,dest={0}/image.tar', runner.temp) || '' }}
           build-args: ${{ inputs.docker-build-args }}
           cache-from: type=gha,scope=${{ inputs.cache-scope }}
           cache-to: type=gha,mode=max,scope=${{ inputs.cache-scope }}
+      - name: Trivy image scan
+        if: ${{ env.IMAGE_MODE != 'off' }}
+        env:
+          TRIVY_CACHE_DIR: ${{ runner.temp }}/trivy-cache
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            aarch64|arm64) arch=ARM64; sha=fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595 ;;
+            x86_64)        arch=64bit; sha=c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6 ;;
+            *) echo "::error::unsupported architecture $(uname -m)"; exit 1 ;;
+          esac
+          bin="${RUNNER_TEMP}/security-bin"
+          mkdir -p "${bin}"
+          curl -fsSL --retry 3 -o "${bin}/trivy.tar.gz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-${arch}.tar.gz"
+          echo "${sha}  ${bin}/trivy.tar.gz" | sha256sum -c - >/dev/null
+          tar -xzf "${bin}/trivy.tar.gz" -C "${bin}" trivy
+          report="${RUNNER_TEMP}/trivy-image.json"
+          args=(image --input "${RUNNER_TEMP}/image.tar" --quiet --scanners vuln --severity "HIGH,CRITICAL"
+                --ignore-unfixed --exit-code 10 --format json --output "${report}")
+          if [[ -f .trivyignore.yaml ]]; then args+=(--ignorefile .trivyignore.yaml); fi
+          rc=0
+          "${bin}/trivy" "${args[@]}" || rc=$?
+          rm -f "${RUNNER_TEMP}/image.tar"
+          if [[ "$rc" == 10 ]]; then
+            count="$(jq '[.Results[]? | .Vulnerabilities // [] | length] | add // 0' "${report}")"
+            if [[ "${DETAILS}" == "true" ]]; then "${bin}/trivy" convert --quiet --format table "${report}"; fi
+            msg="Trivy image: ${count} fixable HIGH/CRITICAL vulnerability(ies). Update the base image or packages, or add to .trivyignore."
+            if [[ "${IMAGE_MODE}" == "warn" ]]; then echo "::warning::${msg}"; exit 0; fi
+            echo "::error::${msg}"
+          fi
+          exit "$rc"
 
   docker-push:
     name: Docker push
     outputs:
       pushed: ${{ steps.plan.outputs.push }}
-    needs: [typecheck, coverage, docker-build]
+    needs: [security, typecheck, coverage, docker-build]
     if: ${{ inputs.docker-build && inputs.docker-push }}
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     steps:
@@ -238,24 +295,24 @@ jobs:
           done
           echo "push=${push}" >> "$GITHUB_OUTPUT"
           echo "ref='${REF}' publishable=${push}"
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: ${{ steps.plan.outputs.push == 'true' }}
         with:
           repository: ${{ inputs.source-repository || github.repository }}
           ref: ${{ inputs.source-sha || github.sha }}
           token: ${{ secrets.SOURCE_REPO_PAT || github.token }}
           persist-credentials: false
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         if: ${{ steps.plan.outputs.push == 'true' }}
       - name: Login to GHCR
         if: ${{ steps.plan.outputs.push == 'true' }}
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.REGISTRY_TOKEN || secrets.GITHUB_TOKEN }}
       # Same scope as docker-build, so this is a cache hit, not a rebuild.
-      - uses: docker/build-push-action@v7
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         if: ${{ steps.plan.outputs.push == 'true' }}
         with:
           context: ${{ inputs.docker-context }}
