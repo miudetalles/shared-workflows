@@ -54,6 +54,10 @@ on:
       source-sha:
         type: string
         default: ''
+      # Publish a GitHub Release on the source repository after the image is pushed.
+      create-release:
+        type: boolean
+        default: false
       # GitOps release PR (opt-in): set gitops-service to the key under `services:` of the gitops
       # file (e.g. `category`) and, after a pushed image, a PR bumping only that imageTag is opened.
       gitops-service:
@@ -150,6 +154,8 @@ jobs:
           file: ${{ inputs.docker-file }}
           platforms: ${{ inputs.docker-platform }}
           push: ${{ inputs.docker-push }}
+          # Links the GHCR package to the source repo, not to the runner repo.
+          labels: org.opencontainers.image.source=https://github.com/${{ inputs.source-repository || github.repository }}
           tags: |
             ${{ inputs.image-name }}:${{ inputs.source-sha || github.sha }}
             ${{ inputs.image-name }}:${{ steps.tag.outputs.tag }}
@@ -231,3 +237,23 @@ jobs:
             gh pr create --repo "${GITOPS_REPO}" --base main --head "${BRANCH}" \
               --title "release(${ENVIRONMENT}): ${SERVICE} -> ${TAG}" --body "${BODY}"
           fi
+
+  release:
+    name: GitHub Release
+    needs: docker
+    if: ${{ inputs.docker-push && inputs.create-release }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Create the release on the source repository
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_REPO_PAT || github.token }}
+          GH_REPO: ${{ inputs.source-repository || github.repository }}
+          SHA: ${{ inputs.source-sha || github.sha }}
+          IMAGE: ${{ inputs.image-name }}
+        # Needs contents:write on the source repository.
+        run: |
+          set -euo pipefail
+          tag="sha-${SHA::7}"
+          if gh release view "$tag" >/dev/null 2>&1; then echo "$tag already released"; exit 0; fi
+          gh release create "$tag" --target "$SHA" --title "$tag" --generate-notes --notes "Image: \`$IMAGE:$SHA\`"
