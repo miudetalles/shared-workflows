@@ -1,0 +1,128 @@
+name: Security scan
+
+# Gitleaks (secrets in the commits being built) + Trivy (lockfile vulnerabilities and IaC misconfig).
+# Called by node-service-ci and node-frontend-ci; image scanning lives in their docker jobs.
+# Docs and overrides: README.md, "Security scanning".
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        type: string
+        default: '["self-hosted","Linux","ARM64"]'
+      source-repository:
+        type: string
+        default: ''
+      source-sha:
+        type: string
+        default: ''
+    secrets:
+      SOURCE_REPO_PAT:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Secrets, dependencies, misconfig
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 10
+    env:
+      # enforce (default, also for unknown values) | warn | off
+      MODE: ${{ vars.SECURITY_SCAN_MODE || 'enforce' }}
+      # Findings are listed in the log only when the caller scans itself. Event-driven runs happen in a
+      # public runner repo, so they print counts only unless SECURITY_SCAN_DETAILS=true.
+      DETAILS: ${{ inputs.source-repository == '' || vars.SECURITY_SCAN_DETAILS == 'true' }}
+      GITLEAKS_VERSION: '8.30.1'
+      TRIVY_VERSION: '0.77.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ env.MODE != 'off' }}
+        with:
+          repository: ${{ inputs.source-repository || github.repository }}
+          ref: ${{ inputs.source-sha || github.sha }}
+          token: ${{ secrets.SOURCE_REPO_PAT || github.token }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Gitleaks and Trivy (checksum verified)
+        if: ${{ env.MODE != 'off' }}
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            aarch64|arm64)
+              gl_arch=arm64; gl_sha=e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080
+              tv_arch=ARM64; tv_sha=fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595 ;;
+            x86_64)
+              gl_arch=x64;   gl_sha=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+              tv_arch=64bit; tv_sha=c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6 ;;
+            *) echo "::error::unsupported architecture $(uname -m)"; exit 1 ;;
+          esac
+          bin="${RUNNER_TEMP}/security-bin"
+          mkdir -p "${bin}"
+          fetch() { # url sha256 binary
+            curl -fsSL --retry 3 -o "${bin}/$3.tar.gz" "$1"
+            echo "$2  ${bin}/$3.tar.gz" | sha256sum -c - >/dev/null
+            tar -xzf "${bin}/$3.tar.gz" -C "${bin}" "$3"
+          }
+          fetch "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_${gl_arch}.tar.gz" "${gl_sha}" gitleaks
+          fetch "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-${tv_arch}.tar.gz" "${tv_sha}" trivy
+          echo "${bin}" >> "${GITHUB_PATH}"
+
+      - name: Gitleaks
+        if: ${{ env.MODE != 'off' }}
+        env:
+          SHA: ${{ inputs.source-sha || github.sha }}
+          # Only meaningful when the caller runs this itself; event-driven runs have no base in the payload.
+          EVENT_BASE: ${{ inputs.source-repository == '' && (github.event.pull_request.base.sha || github.event.before) || '' }}
+        run: |
+          set -euo pipefail
+          exists() { git rev-parse --verify -q "$1^{commit}" >/dev/null; }
+          base=""
+          if [[ -n "${EVENT_BASE}" && ! "${EVENT_BASE}" =~ ^0+$ ]] && exists "${EVENT_BASE}"; then
+            base="${EVENT_BASE}"
+          else
+            for b in origin/main origin/master; do
+              if exists "$b"; then base="$(git merge-base "$b" "${SHA}" || true)"; break; fi
+            done
+            # Building the default branch itself: scan what the tip commit (or merge) brought in.
+            if [[ -z "${base}" || "${base}" == "${SHA}" ]]; then
+              base=""
+              if exists "${SHA}^"; then base="${SHA}^"; fi
+            fi
+          fi
+          range="${base:+${base}..}${SHA}"
+          echo "Scanning commits: ${range}"
+          args=(git --redact --no-banner --exit-code 10 --log-opts="${range}")
+          if [[ "${DETAILS}" == "true" ]]; then args+=(--verbose); fi
+          rc=0
+          gitleaks "${args[@]}" . || rc=$?
+          if [[ "$rc" == 10 ]]; then
+            msg="Gitleaks found secrets in ${range}. Rotate them; false positives go in .gitleaksignore."
+            if [[ "${MODE}" == "warn" ]]; then echo "::warning::${msg}"; exit 0; fi
+            echo "::error::${msg}"
+          fi
+          exit "$rc"
+
+      - name: Trivy (dependencies and misconfiguration)
+        # Run even if Gitleaks failed, so one run reports everything.
+        if: ${{ !cancelled() && env.MODE != 'off' }}
+        env:
+          TRIVY_CACHE_DIR: ${{ runner.temp }}/trivy-cache
+        run: |
+          set -euo pipefail
+          report="${RUNNER_TEMP}/trivy-fs.json"
+          args=(fs --quiet --scanners "vuln,misconfig" --severity "HIGH,CRITICAL" --ignore-unfixed
+                --skip-dirs '**/node_modules' --exit-code 10 --format json --output "${report}")
+          if [[ -f .trivyignore.yaml ]]; then args+=(--ignorefile .trivyignore.yaml); fi
+          rc=0
+          trivy "${args[@]}" . || rc=$?
+          if [[ "$rc" == 10 ]]; then
+            count="$(jq '[.Results[]? | (.Vulnerabilities // [] | length) + ([.Misconfigurations[]? | select(.Status == "FAIL")] | length)] | add // 0' "${report}")"
+            if [[ "${DETAILS}" == "true" ]]; then trivy convert --quiet --format table "${report}"; fi
+            msg="Trivy: ${count} fixable HIGH/CRITICAL finding(s). Reproduce: trivy fs --scanners vuln,misconfig --severity HIGH,CRITICAL --ignore-unfixed ."
+            if [[ "${MODE}" == "warn" ]]; then echo "::warning::${msg}"; exit 0; fi
+            echo "::error::${msg}"
+          fi
+          exit "$rc"

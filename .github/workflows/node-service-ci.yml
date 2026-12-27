@@ -92,17 +92,29 @@ permissions:
   packages: write
 
 jobs:
+  security:
+    name: Security
+    permissions:
+      contents: read
+    uses: ./.github/workflows/security-scan.yml
+    with:
+      runs-on: ${{ inputs.runs-on }}
+      source-repository: ${{ inputs.source-repository }}
+      source-sha: ${{ inputs.source-sha }}
+    secrets:
+      SOURCE_REPO_PAT: ${{ secrets.SOURCE_REPO_PAT }}
+
   test:
     name: Test
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ inputs.source-repository || github.repository }}
           ref: ${{ inputs.source-sha || github.sha }}
           token: ${{ secrets.SOURCE_REPO_PAT || github.token }}
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ inputs.node-version }}
           cache: npm
@@ -123,37 +135,44 @@ jobs:
 
   docker:
     name: Docker build
-    needs: test
+    needs: [test, security]
     if: ${{ inputs.docker-build }}
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     outputs:
       image-tag: ${{ steps.tag.outputs.tag }}
+    env:
+      # enforce (default) | warn | off
+      IMAGE_MODE: ${{ vars.SECURITY_IMAGE_SCAN_MODE || vars.SECURITY_SCAN_MODE || 'enforce' }}
+      DETAILS: ${{ inputs.source-repository == '' || vars.SECURITY_SCAN_DETAILS == 'true' }}
+      TRIVY_VERSION: '0.77.0'
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ inputs.source-repository || github.repository }}
           ref: ${{ inputs.source-sha || github.sha }}
           token: ${{ secrets.SOURCE_REPO_PAT || github.token }}
           persist-credentials: false
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Immutable short tag
         id: tag
         env:
           SHA: ${{ inputs.source-sha || github.sha }}
         run: echo "tag=sha-${SHA::7}" >> "$GITHUB_OUTPUT"
-      - name: Login to GHCR
-        if: ${{ inputs.docker-push }}
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.REGISTRY_TOKEN || secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v7
+      # The scan needs a single-platform tarball; for a platform list the first one is scanned.
+      - name: Pick the platform to scan
+        id: scan-platform
+        env:
+          PLATFORMS: ${{ inputs.docker-platform }}
+        run: echo "platform=${PLATFORMS%%,*}" >> "$GITHUB_OUTPUT"
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ inputs.docker-context }}
           file: ${{ inputs.docker-file }}
-          platforms: ${{ inputs.docker-platform }}
-          push: ${{ inputs.docker-push }}
+          platforms: ${{ steps.scan-platform.outputs.platform }}
+          push: false
+          provenance: false
+          outputs: ${{ env.IMAGE_MODE != 'off' && format('type=docker,dest={0}/image.tar', runner.temp) || '' }}
           # Links the GHCR package to the source repo, not to the runner repo.
           labels: org.opencontainers.image.source=https://github.com/${{ inputs.source-repository || github.repository }}
           tags: |
@@ -162,6 +181,63 @@ jobs:
             ${{ inputs.image-name }}:latest
           cache-from: type=gha,scope=${{ inputs.cache-scope }}
           cache-to: type=gha,mode=max,scope=${{ inputs.cache-scope }}
+          secrets: |
+            github_token=${{ secrets.NPM_TOKEN }}
+      - name: Trivy image scan
+        if: ${{ env.IMAGE_MODE != 'off' }}
+        env:
+          TRIVY_CACHE_DIR: ${{ runner.temp }}/trivy-cache
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            aarch64|arm64) arch=ARM64; sha=fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595 ;;
+            x86_64)        arch=64bit; sha=c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6 ;;
+            *) echo "::error::unsupported architecture $(uname -m)"; exit 1 ;;
+          esac
+          bin="${RUNNER_TEMP}/security-bin"
+          mkdir -p "${bin}"
+          curl -fsSL --retry 3 -o "${bin}/trivy.tar.gz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-${arch}.tar.gz"
+          echo "${sha}  ${bin}/trivy.tar.gz" | sha256sum -c - >/dev/null
+          tar -xzf "${bin}/trivy.tar.gz" -C "${bin}" trivy
+          report="${RUNNER_TEMP}/trivy-image.json"
+          args=(image --input "${RUNNER_TEMP}/image.tar" --quiet --scanners vuln --severity "HIGH,CRITICAL"
+                --ignore-unfixed --exit-code 10 --format json --output "${report}")
+          if [[ -f .trivyignore.yaml ]]; then args+=(--ignorefile .trivyignore.yaml); fi
+          rc=0
+          "${bin}/trivy" "${args[@]}" || rc=$?
+          rm -f "${RUNNER_TEMP}/image.tar"
+          if [[ "$rc" == 10 ]]; then
+            count="$(jq '[.Results[]? | .Vulnerabilities // [] | length] | add // 0' "${report}")"
+            if [[ "${DETAILS}" == "true" ]]; then "${bin}/trivy" convert --quiet --format table "${report}"; fi
+            msg="Trivy image: ${count} fixable HIGH/CRITICAL vulnerability(ies). Update the base image or packages, or add to .trivyignore."
+            if [[ "${IMAGE_MODE}" == "warn" ]]; then echo "::warning::${msg}"; exit 0; fi
+            echo "::error::${msg}"
+          fi
+          exit "$rc"
+      - name: Login to GHCR
+        if: ${{ inputs.docker-push }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.REGISTRY_TOKEN || secrets.GITHUB_TOKEN }}
+      # Same builder and inputs as the scanned build, so this is a cache hit.
+      - name: Push image
+        if: ${{ inputs.docker-push }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ inputs.docker-context }}
+          file: ${{ inputs.docker-file }}
+          platforms: ${{ inputs.docker-platform }}
+          push: true
+          # Links the GHCR package to the source repo, not to the runner repo.
+          labels: org.opencontainers.image.source=https://github.com/${{ inputs.source-repository || github.repository }}
+          tags: |
+            ${{ inputs.image-name }}:${{ inputs.source-sha || github.sha }}
+            ${{ inputs.image-name }}:${{ steps.tag.outputs.tag }}
+            ${{ inputs.image-name }}:latest
+          cache-from: type=gha,scope=${{ inputs.cache-scope }}
           secrets: |
             github_token=${{ secrets.NPM_TOKEN }}
 
@@ -175,7 +251,7 @@ jobs:
       HAS_APP: ${{ secrets.GITOPS_APP_ID != '' }}
     steps:
       - name: Login to GHCR
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -190,7 +266,7 @@ jobs:
       - name: GitOps App token
         id: app
         if: ${{ env.HAS_APP == 'true' }}
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.GITOPS_APP_ID }}
           private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
